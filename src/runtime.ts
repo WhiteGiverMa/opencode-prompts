@@ -26,9 +26,12 @@ import {
   hasMarkerNamespace,
   hasOwnedRegion,
   markerNamespaceCount,
+  ownedSeedBody,
   replaceAnyOwnedRegion,
   replaceOwnedRegion,
+  replacePlainOwnedRegion,
   seedNativeRegion,
+  stripManagedMarkers,
   wrapSeed,
 } from './markers.ts';
 import { resolvePath, sameFile } from './paths.ts';
@@ -348,8 +351,14 @@ export class PromptsRuntime {
         // that region directly; only a truly marker-less role needs the
         // pre-takeover native snapshot.
         if (replaceAnyOwnedRegion(event.system, this.generation, event.agent, body) === 'missing') {
-          const native = await this.nativeFor(event.agent);
-          seedNativeRegion(event.system, native, seed);
+          // A host that reuses the system parts of an earlier request sees the
+          // body without markers (they are stripped before dispatch). Refresh
+          // that plain body instead of treating the role as unseeded.
+          const previous = ownedSeedBody(this.seeds.get(event.agent));
+          if (replacePlainOwnedRegion(event.system, previous, body) === 'missing') {
+            const native = await this.nativeFor(event.agent);
+            seedNativeRegion(event.system, native, seed);
+          }
         }
         const application = await this.seedAgent(
           managedSignature(definition),
@@ -360,9 +369,11 @@ export class PromptsRuntime {
         if (application === 'deferred') {
           this.log.write({ phase: 'seed', code: 'seed-deferred', session, agent, model });
         }
+        stripManagedMarkers(event.system);
         this.log.write({ phase: 'context', code: 'reseeded', session, agent, model });
         return;
       }
+      stripManagedMarkers(event.system);
       this.log.write({ phase: 'context', code: 'ok', session, agent, model });
     } catch (error) {
       const failure = toFailure(error);

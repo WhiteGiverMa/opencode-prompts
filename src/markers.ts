@@ -57,6 +57,81 @@ export type RegionReplacement = 'replaced' | 'missing';
 
 export type OwnedRegionState = 'current' | 'stale' | 'none' | 'foreign';
 
+const MARKER_LINE = /^[ \t]*<<<opencode-prompts\|g=[^|\r\n]*\|agent=[^|\r\n]*\|(?:begin|end)>>>[ \t]*\r?$/;
+
+/**
+ * Removes owned-region marker lines from every system part in place.
+ *
+ * The markers are an internal ownership protocol between this runtime and the
+ * host registry: the model never needs to see them. Context rendering strips
+ * them after the authoritative body has been written, so the request carries
+ * the pure rendered prompt while the role's registered system keeps its seed
+ * for the next request.
+ */
+export function stripManagedMarkers(system: SystemPartLike[]): void {
+  for (let index = 0; index < system.length; index += 1) {
+    const part = system[index];
+    if (part === undefined || !part.text.includes(MARKER_ROOT)) continue;
+    const kept = part.text.split('\n').filter((line) => !MARKER_LINE.test(line));
+    let text = kept.join('\n');
+    if (text.includes(MARKER_ROOT)) {
+      text = text.replace(/<<<opencode-prompts\|g=[^|\r\n]*\|agent=[^|\r\n]*\|(?:begin|end)>>>/g, '');
+    }
+    system[index] = { ...part, text };
+  }
+}
+
+/**
+ * Extracts the owned body from one wrapped seed. The seed format is fixed by
+ * `wrapSeed`, so the first and last newline are the protocol boundaries and the
+ * body itself is returned byte for byte.
+ */
+export function ownedSeedBody(seed: string | undefined): string | undefined {
+  if (seed === undefined) return undefined;
+  const match =
+    /^<<<opencode-prompts\|g=[^|\r\n]*\|agent=[^|\r\n]*\|begin>>>\r?\n([\s\S]*?)\r?\n<<<opencode-prompts\|g=[^|\r\n]*\|agent=[^|\r\n]*\|end>>>$/.exec(
+      seed,
+    );
+  return match?.[1];
+}
+
+/**
+ * Fallback for a system that was already stripped by an earlier request and is
+ * reused verbatim by the host. When the previous rendered body is present
+ * exactly once, it is the owned region and can be refreshed without markers.
+ */
+export function replacePlainOwnedRegion(
+  system: SystemPartLike[],
+  previousBody: string | undefined,
+  body: string,
+): RegionReplacement {
+  if (previousBody === undefined || previousBody.length === 0) return 'missing';
+  const location = locateText(system, previousBody);
+  if (location !== undefined) {
+    const part = system[location.index];
+    if (part === undefined) return 'missing';
+    system[location.index] = {
+      ...part,
+      text: `${part.text.slice(0, location.at)}${body}${part.text.slice(location.at + previousBody.length)}`,
+    };
+    return 'replaced';
+  }
+  return body.length === 0 || locateText(system, body) === undefined ? 'missing' : 'replaced';
+}
+
+function locateText(system: SystemPartLike[], search: string): { index: number; at: number } | undefined {
+  let found: { index: number; at: number } | undefined;
+  for (let index = 0; index < system.length; index += 1) {
+    const part = system[index];
+    if (part === undefined) continue;
+    const at = part.text.indexOf(search);
+    if (at === -1) continue;
+    if (part.text.indexOf(search, at + 1) !== -1 || found !== undefined) return undefined;
+    found = { index, at };
+  }
+  return found;
+}
+
 /**
  * Classifies a role system without mutating it. `stale` means exactly one
  * complete marker pair for this agent exists under another generation: the

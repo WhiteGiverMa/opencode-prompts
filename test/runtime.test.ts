@@ -599,7 +599,7 @@ describe('render freshness and replacement scope', () => {
     const host = new FakeHost(dir);
     host.role('build');
     host.sessions.set('s', { agent: 'build', model: OPENAI });
-    const { runtime, cleanup } = await start(host);
+    const { cleanup } = await start(host);
     await host.firePrompt('s');
     write('prompts.jsonc', definition(buildPolicy('BODY TWO')));
     const prefix = 'HOST PREFIX\n';
@@ -612,9 +612,26 @@ describe('render freshness and replacement scope', () => {
       tools: {},
     };
     await host.fireContext(event);
-    const expected = `${prefix}${beginMarker(runtime.generation, 'build')}\nBODY TWO\n${endMarker(runtime.generation, 'build')}${suffix}`;
+    const expected = `${prefix}BODY TWO${suffix}`;
     expect(event.system[0]?.text).toBe(expected);
+    expect(event.system[0]?.text).not.toContain('<<<opencode-prompts');
     expect(event.system[1]?.text).toBe('SECOND PART');
+    await cleanup();
+  });
+
+  test('a reused context system after stripping keeps rendering without markers', async () => {
+    write('prompts.jsonc', definition(buildPolicy('BODY ONE')));
+    const host = new FakeHost(dir);
+    host.role('build');
+    host.sessions.set('s', { agent: 'build', model: OPENAI });
+    const { cleanup } = await start(host);
+    await host.firePrompt('s');
+    const event = host.contextOf('s', 'build', OPENAI);
+    expect(await host.fireContext(event)).toBe('BODY ONE');
+    write('prompts.jsonc', definition(buildPolicy('BODY TWO')));
+    expect(await host.fireContext(event)).toBe('BODY TWO');
+    expect(systemText(event.system)).not.toContain('<<<opencode-prompts');
+    expect(host.seedOf('build')).toContain('BODY TWO');
     await cleanup();
   });
 
@@ -735,8 +752,9 @@ describe('region integrity and removal', () => {
     await host.fireContext(event);
     const seed = `${beginMarker(runtime.generation, 'build')}\nBODY\n${endMarker(runtime.generation, 'build')}`;
     expect(event.system[0]?.text).toBe('GUARD');
-    expect(event.system[1]?.text).toBe(seed);
+    expect(event.system[1]?.text).toBe('BODY');
     expect(event.system[2]?.text).toBe('SECOND PART');
+    expect(systemText(event.system)).not.toContain('<<<opencode-prompts');
     expect(host.seedOf('build')).toBe(seed);
     expect(readFileSync(join(dir, 'opencode-prompts.log'), 'utf8')).toContain('"code":"reseeded"');
     await cleanup();
@@ -763,8 +781,10 @@ describe('region integrity and removal', () => {
     const second = event('two');
     await Promise.all([host.fireContext(first), host.fireContext(second)]);
     const seed = `${beginMarker(runtime.generation, 'build')}\nBODY\n${endMarker(runtime.generation, 'build')}`;
-    expect(first.system[0]?.text).toBe(seed);
-    expect(second.system[0]?.text).toBe(seed);
+    expect(first.system[0]?.text).toBe('BODY');
+    expect(second.system[0]?.text).toBe('BODY');
+    expect(systemText(first.system)).not.toContain('<<<opencode-prompts');
+    expect(systemText(second.system)).not.toContain('<<<opencode-prompts');
     expect(host.seedOf('build')).toBe(seed);
     expect(readFileSync(join(dir, 'opencode-prompts.log'), 'utf8').match(/"code":"reseeded"/g)?.length).toBe(2);
     await cleanup();
@@ -790,7 +810,7 @@ describe('region integrity and removal', () => {
       if (agent !== undefined) agent.system = oldSeed;
     };
 
-    const { runtime, cleanup } = await start(host);
+    const { cleanup } = await start(host);
     await host.firePrompt('s');
     const event: ContextEvent = {
       sessionID: 's',
@@ -800,10 +820,10 @@ describe('region integrity and removal', () => {
       tools: {},
     };
     await host.fireContext(event);
-    const seed = `${beginMarker(runtime.generation, 'build')}\nBODY\n${endMarker(runtime.generation, 'build')}`;
     expect(event.system[0]?.text).toBe('GUARD');
-    expect(event.system[1]?.text).toBe(`PREFIX\n${seed}\nSUFFIX`);
+    expect(event.system[1]?.text).toBe('PREFIX\nBODY\nSUFFIX');
     expect(event.system[2]?.text).toBe('TAIL');
+    expect(systemText(event.system)).not.toContain('<<<opencode-prompts');
     const log = readFileSync(join(dir, 'opencode-prompts.log'), 'utf8');
     expect(log).toContain('"code":"seed-deferred"');
     expect(log).toContain('"code":"reseeded"');
@@ -851,7 +871,7 @@ describe('region integrity and removal', () => {
       await first.cleanup();
       expect(host.seedOf('build')).toBe('');
 
-      const { runtime, cleanup } = await start(host);
+      const { cleanup } = await start(host);
       const event = host.contextOf('s', 'build', OPENAI);
       event.system.unshift({ text: 'NEIGHBOR GUARD' });
       event.system.push({ text: 'PROJECT INSTRUCTIONS' });
@@ -861,8 +881,8 @@ describe('region integrity and removal', () => {
       const text = systemText(event.system);
       expect(text).toContain('BODY');
       expect(text).not.toContain(DEFAULT_SYSTEM);
-      expect(text).toContain(beginMarker(runtime.generation, 'build'));
-      expect(text.split('<<<opencode-prompts|').length - 1).toBe(2);
+      expect(text).not.toContain('<<<opencode-prompts');
+      expect(text.split('<<<opencode-prompts|').length - 1).toBe(0);
       await cleanup();
     });
   }
