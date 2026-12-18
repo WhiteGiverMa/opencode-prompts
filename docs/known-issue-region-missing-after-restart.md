@@ -1,7 +1,7 @@
 # Known Issue: region-missing on first request after server restart
 
-> 状态：重启恢复部分修复，热重载 seed 接管已补齐（2026-10-25）；剩余缺口作为使用限制保留，暂不修改宿主
-> 影响面：修复前服务重启/插件热重载后的首个恢复请求可能被阻断一次；热重载路径现在由 context 直接接管旧世代 region。
+> 状态：重启恢复部分修复，热重载 seed 接管（2026-10-25）与顺位夺回 + 前序拼接兼容（2026-12-18）已补齐；仅省略/空 `system` 缺口作为使用限制保留，暂不修改宿主
+> 影响面：修复前服务重启/插件热重载后的首个恢复请求可能被阻断一次；现已支持自动夺回 `agent.transform` 队尾顺位，并在无 marker 恢复时兼容前序 `session.context` 钩子对非空原生正文的前后缀拼接。
 
 ## 现象
 
@@ -119,11 +119,27 @@ context   ok
   - live 构建触发的 11:21 热重载后没有 `seed-missing`；11:28 的 admission/context 均为 `ok`。
 - 代价：`agent.transform` 现在只保证注册表尽力同步，请求正确性由 context 保证。这是热重载期间旧 transform 仍可能覆盖注册表时的必要降级；外来 marker 仍不会被猜测覆盖。
 
+## 热重载顺位反转与前序拼接兼容（2026-12-18）
+
+2026-12-18 在 OpenCode v2.6.3 上复现了两个叠加问题：
+
+- **顺位反转导致持续 `seed-deferred`**：编辑排在 `opencode-prompts` 后面的插件配置时，`Plugin.activate` 保活前缀插件而重装后缀插件及内置 `ConfigAgentPlugin`（`opencode.config.agent`）。重装后的 `ConfigAgentPlugin` 排到了 `opencode-prompts` 旧 `agent.transform` 之后，每次 `reloadAgents()` 都会把 seed 盖回原生正文；而旧 `this.transform` 仍在，后续 admission 不会重注册，持续退化为 `seed-deferred`。
+- **丢失 marker 后前序拼接触发 `region-missing`**：排在前面的 `session.context` 钩子（如 `opencode-magic-context`）会往 `event.system[0]` 末尾追加 guidance；一旦无 marker 退回 `seedNativeRegion`，原有的 `part.text === native` 整段全等检查失败，直接阻断请求。
+
+修复：
+
+- **`agent.transform` 队尾顺位自动夺回**：`seedAgent` 在 `reloadAgents()` 后若发现角色处于 `stale` / `none` 状态（不含 `foreign`），会串行合并并发调用、释放旧 `this.transform` 并在队尾重新注册后重载一次，夺回顺位并记 `seed-reordered`；单次调用最多重试一次，若宿主仍无法覆盖则降级记 `seed-deferred`，避免死循环。`foreign` / 损坏 marker 仍直接 fail-closed 抛 `seed-missing`。
+- **`seedNativeRegion` 精确唯一区间替换**：非空 `native` 在 `event.system` 中精确唯一出现一次且不存在保留 marker 冲突时，仅替换 `native` 对应区间为 `seed`，原样保留前序钩子拼接的前后缀和相邻 part；空/缺失 `native`、出现 0 次或 >= 2 次、以及存在任何保留 marker 冲突时仍严格 fail-closed。
+- **验证（OpenCode v2.6.3）**：
+  - `bun test`：`107 pass / 2 fail`（仅保留既有 omitted/empty 两条恢复缺口测试）。
+  - `QA_RELOAD_MODE=trailing node qa/hot-reload.mjs`（前缀保活 + 后缀新增插件 + 前序后缀拼接钩子）：通过，日志出现 `seed-reordered` 与 `context/reseeded`，无 `startup` 重启、无 `region-missing`，前序后缀保留。
+  - `QA_SYSTEM_MODE=configured QA_NEIGHBOR_MODE=wrapped node qa/restart-resume.mjs`：通过，`reseeded=2`、`PREFIX`/`SUFFIX`/`GUARD`/`TAIL` 均完整保留。
+
 ## 残余边界
 
 - marker 存在但重复/乱序/被改写：仍然阻断，不会自愈。
-- 只有被插件定义接管的角色才需要恢复 owned region；未接管的默认角色保持宿主行为，不会仅因没有原生 system 而触发 `region-missing`。被接管的角色没有配置原生 system（宿主使用默认提示词）时，插件拿不到可证明归属的 part 身份，恢复会 fail-closed。非空原生 system 只有在能唯一精确匹配时才支持恢复；完整覆盖省略/空值和任意更早钩子的组合，需要宿主补充可靠的接管时机或正文归属接口。
-- 更早注册的 context 钩子如果 prepend 独立 part，恢复只替换精确匹配的原生 part，不会覆盖它；如果原生文本本身被改写或在多个 part 中重复，则 fail-closed。
+- 只有被插件定义接管的角色才需要恢复 owned region；未接管的默认角色保持宿主行为，不会仅因没有原生 system 而触发 `region-missing`。被接管的角色没有配置原生 system（宿主使用默认提示词）时，插件拿不到可证明归属的 part 身份，恢复会 fail-closed。完整覆盖省略/空值和任意更早钩子直接改写原生正文的组合，仍需宿主补充可靠的 preflight 或正文归属接口。
+- 更早注册的 context 钩子如果新增独立 part，或在非空原生正文前后拼接前后缀且原生正文在 `event.system` 中唯一完整保留，恢复只替换原生区间并保留其他文本；如果原生文本本身被改写、删除或在 `event.system` 中出现多次，则 fail-closed。
 - `session.compaction` / `session.generate` 有各自的钩子，不走 context reseed；它们不会因此被阻断，但也不会在这次修复中获得 seed 刷新。
 
 ## 关联

@@ -77,7 +77,7 @@ bun run build
 | 已接管角色收到新的普通用户消息 | 先执行 admission，再使用模板；原生 `system` 可以省略或为空 |
 | 服务重启后自动恢复已接管角色，且原生 `system` 非空、在请求中能唯一精确匹配 | 自动重新 seed，日志记 `context/reseeded` |
 | 自动恢复已接管角色，但原生 `system` 省略或为 `""` | 本次恢复请求可能报 `region-missing`，在发给模型前阻断 |
-| 自动恢复时，其他钩子已改写、包裹或复制了无 marker 的原生正文，导致不能唯一精确匹配 | 同样保守阻断，不猜测应覆盖哪个 part |
+| 自动恢复时，其他钩子已改写、删除或复制了无 marker 的原生正文，导致不能唯一精确匹配（仅在前后拼接前后缀时支持精准替换原生区间） | 同样保守阻断，不猜测应覆盖哪个 part |
 
 这是**已知的恢复兼容性缺口，不是用户配置错误**。插件不会靠覆盖 `system[0]` 或保留默认正文再追加模板来绕过保护。其他插件新增的独立 part 会保留；已有有效 marker 时，marker 外的前后缀也会保留。
 
@@ -85,7 +85,7 @@ bun run build
 
 ### 热重载
 
-插件自己被 OpenCode 热重载时，宿主可能保留上一世代的完整 marker，或没有把新世代的 transform 写回注册表。现在 `context` 会直接接管旧世代遗留的 owned region，日志记 `seed-deferred`，请求继续；只有外来、重复、乱序或被改写的 marker 才会阻断。`agent.transform` 因此退化为尽力同步注册表，实际请求正文由 context 保证。
+插件或同宿主其他插件发生热重载时，可能出现旧世代 marker 残留或 `agent.transform` 顺位被重装后的 `ConfigAgentPlugin` 覆盖。现在运行时会自动释放旧 transform 并重新注册到队尾以夺回顺位（日志记 `seed-reordered`），单次有界重试后若仍无法覆盖则降级记 `seed-deferred`，并由 `context` 直接接管旧世代 region 或在唯一匹配原生区间时保留前序拼接前后缀；只有外来、重复、乱序或被改写的 marker 才会阻断。
 
 本项目目前不修改宿主、不放宽归属检查；完整支持等待宿主提供可靠的 preflight 或正文归属接口。复现、证据与接口缺口见 [已知问题记录](docs/known-issue-region-missing-after-restart.md)。
 
@@ -104,7 +104,7 @@ bun run build
   ```
 
 - 完整 QA：`node qa/native-v2.mjs`，在隔离环境里起官方二进制和 mock 供应商跑 26 个用例。
-- 重启恢复 QA：`node qa/restart-resume.mjs`，在隔离的 `serve --service` 中途 SIGKILL 两个共享角色、使用不同模型的会话。默认验证非空原生 system 和独立 neighbor part 的恢复；`QA_SYSTEM_MODE=omitted` / `empty` 复现已知缺口，`QA_NEIGHBOR_MODE=wrapped` 复现恢复前正文被包裹的限制。这些缺口用例当前预期以非零状态退出，不代表已修复。可用 `OPENCODE_V2_BINARY` 指定宿主二进制。
+- 重启恢复 QA：`node qa/restart-resume.mjs`，在隔离的 `serve --service` 中途 SIGKILL 两个共享角色、使用不同模型的会话。默认验证非空原生 system 和独立 neighbor part 的恢复；`QA_NEIGHBOR_MODE=wrapped` 验证恢复前正文被前后缀包裹时的精确区间替换；`QA_SYSTEM_MODE=omitted` / `empty` 复现剩余已知缺口（当前仍预期以非零状态退出）。可用 `OPENCODE_V2_BINARY` 指定宿主二进制。
 - 热重载 QA：`node qa/hot-reload.mjs`（默认修改插件产物触发）或 `QA_RELOAD_MODE=config node qa/hot-reload.mjs`（写配置新增插件触发），在隔离 `serve --service` 的在飞回合中热重载插件，验证旧世代 region 被接管、没有 `seed-missing`。
 - 验证环境：官方 v2.0.24 + Linux/WSL2 + 本地 mock。
 - MIT，见 [LICENSE](LICENSE)。
