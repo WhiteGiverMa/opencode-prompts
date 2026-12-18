@@ -262,23 +262,29 @@ export function replaceOwnedRegion(
 }
 
 /**
- * Swaps the one native system part of a role that lost its markers for a
- * freshly wrapped seed. An absent, empty or duplicated native text has no
- * unambiguous target and fails closed: replacing an arbitrary part could
- * delete a preceding plugin's instructions or the host's default prompt.
+ * Swaps the one native system span of a role that lost its markers for a
+ * freshly wrapped seed, preserving any prefix or suffix added by an earlier
+ * context hook. An absent, empty, missing, or duplicated native text, or any
+ * existing reserved marker token, has no unambiguous target and fails closed:
+ * replacing an arbitrary part could delete a preceding plugin's instructions
+ * or the host's default prompt.
  */
 export function seedNativeRegion(system: SystemPartLike[], native: string | undefined, seed: string): void {
   if (native === undefined || native.length === 0) throw regionFailure('region-missing', 0);
-  let index = -1;
-  for (let current = 0; current < system.length; current += 1) {
-    const part = system[current];
-    if (part === undefined || part.text !== native) continue;
-    if (index !== -1) throw regionFailure('region-missing', 0);
-    index = current;
+  if (hasMarkerNamespace(native)) throw regionFailure('region-malformed', markerNamespaceCount(native));
+  let namespace = 0;
+  for (const part of system) {
+    if (part !== undefined) namespace += occurrences(part.text, `${MARKER_ROOT}|`);
   }
-  const part = system[index];
+  if (namespace > 0) throw regionFailure('region-malformed', namespace);
+  const location = locateText(system, native);
+  if (location === undefined) throw regionFailure('region-missing', 0);
+  const part = system[location.index];
   if (part === undefined) throw regionFailure('region-missing', 0);
-  system[index] = { ...part, text: seed };
+  system[location.index] = {
+    ...part,
+    text: `${part.text.slice(0, location.at)}${seed}${part.text.slice(location.at + native.length)}`,
+  };
 }
 
 function occurrences(text: string, search: string): number {

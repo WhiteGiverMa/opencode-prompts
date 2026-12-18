@@ -297,14 +297,19 @@ export class PromptsRuntime {
         throw error;
       }
       const state = classifyOwnedRegion(current.system, this.generation, resolved.agentID);
+      if (state === 'none' && !this.nativeSystems.has(resolved.agentID)) {
+        this.nativeSystems.set(resolved.agentID, current.system);
+      }
       const application = await this.seedAgent(
         signature,
         resolved.agentID,
         wrapSeed(this.generation, resolved.agentID, body),
-        state === 'stale' ? 'skip' : 'capture',
+        state === 'none' ? 'capture' : 'skip',
       );
       if (application === 'deferred') {
         this.log.write({ phase: 'seed', code: 'seed-deferred', session: event.sessionID, agent: agentID, model });
+      } else if (application === 'reordered') {
+        this.log.write({ phase: 'seed', code: 'seed-reordered', session: event.sessionID, agent: agentID, model });
       }
       this.log.write({
         phase: 'admission',
@@ -368,6 +373,8 @@ export class PromptsRuntime {
         );
         if (application === 'deferred') {
           this.log.write({ phase: 'seed', code: 'seed-deferred', session, agent, model });
+        } else if (application === 'reordered') {
+          this.log.write({ phase: 'seed', code: 'seed-reordered', session, agent, model });
         }
         stripManagedMarkers(event.system);
         this.log.write({ phase: 'context', code: 'reseeded', session, agent, model });
@@ -469,7 +476,7 @@ export class PromptsRuntime {
     agentID: string,
     seed: string,
     native: 'capture' | 'skip' = 'capture',
-  ): Promise<'applied' | 'deferred'> {
+  ): Promise<'applied' | 'reordered' | 'deferred'> {
     if (!hasOwnedRegion(seed, this.generation, agentID)) {
       throw new AdapterError({
         code: 'region-malformed',
@@ -480,13 +487,24 @@ export class PromptsRuntime {
     if (native === 'capture') await this.nativeFor(agentID);
     this.seeds.set(agentID, seed);
     await this.ensureRegistered(signature);
+    let observedTransform = this.transform;
     if (this.applied.get(agentID) !== seed) await this.host.reloadAgents();
-    const refreshed = (await this.host.listAgents()).find((agent) => agent.id === agentID);
-    if (refreshed === undefined) throw new AdapterError({ code: 'agent-missing' });
-    if (hasOwnedRegion(refreshed.system, this.generation, agentID)) return 'applied';
-    const state = classifyOwnedRegion(refreshed.system, this.generation, agentID);
-    if (state === 'stale' || state === 'none') return 'deferred';
-    throw new AdapterError({ code: 'seed-missing', slot: 'system' });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const refreshed = (await this.host.listAgents()).find((agent) => agent.id === agentID);
+      if (refreshed === undefined) throw new AdapterError({ code: 'agent-missing' });
+      if (hasOwnedRegion(refreshed.system, this.generation, agentID)) {
+        return attempt === 0 ? 'applied' : 'reordered';
+      }
+      const state = classifyOwnedRegion(refreshed.system, this.generation, agentID);
+      if (state !== 'stale' && state !== 'none') {
+        throw new AdapterError({ code: 'seed-missing', slot: 'system' });
+      }
+      if (attempt > 0 || this.disposed) return 'deferred';
+      await this.reregisterTransform(signature, observedTransform);
+      observedTransform = this.transform;
+      if (this.applied.get(agentID) !== seed) await this.host.reloadAgents();
+    }
+    return 'deferred';
   }
 
   /**
@@ -494,8 +512,11 @@ export class PromptsRuntime {
    * agent set changed (pruning removed seeds) or a caller forces a restore.
    */
   private async ensureRegistered(signature: string, force = false): Promise<void> {
-    if (this.transform === undefined) {
-      const pending = this.registering ?? this.register(signature);
+    while (this.registering !== undefined) {
+      await this.registering;
+    }
+    if (this.transform === undefined && !this.disposed) {
+      const pending = this.register(signature);
       this.registering = pending;
       try {
         await pending;
@@ -503,7 +524,7 @@ export class PromptsRuntime {
         if (this.registering === pending) this.registering = undefined;
       }
     }
-    if (this.transform === undefined) return;
+    if (this.transform === undefined || this.disposed) return;
     if (force) {
       this.signature = signature;
       this.prune(signature);
@@ -516,10 +537,68 @@ export class PromptsRuntime {
     }
   }
 
+  /**
+   * Disposes the current transform and registers a fresh one at the tail so a
+   * later-reloaded host plugin (such as ConfigAgentPlugin) no longer overwrites
+   * our seeds. Concurrent callers coalesce onto one re-registration.
+   */
+  private async reregisterTransform(signature: string, expected: Registration | undefined): Promise<void> {
+    while (this.registering !== undefined) {
+      await this.registering;
+    }
+    if (this.disposed) return;
+    if (expected !== undefined && this.transform !== expected && this.transform !== undefined) {
+      return;
+    }
+    const pending = (async () => {
+      const previous = this.transform;
+      if (previous !== undefined) {
+        this.transform = undefined;
+        const index = this.registrations.indexOf(previous);
+        if (index !== -1) this.registrations.splice(index, 1);
+        try {
+          await previous.dispose();
+        } catch (error) {
+          this.log.write({ phase: 'seed', code: toFailure(error).code });
+        }
+      }
+      if (this.disposed) return;
+      const next = await this.host.transformAgents(this.applySeeds);
+      if (this.disposed) {
+        try {
+          await next.dispose();
+        } catch {
+          // Ignore disposal failures during runtime teardown.
+        }
+        return;
+      }
+      this.transform = next;
+      this.registrations.push(next);
+      this.signature = signature;
+      this.prune(signature);
+      await this.host.reloadAgents();
+    })();
+    this.registering = pending;
+    try {
+      await pending;
+    } finally {
+      if (this.registering === pending) this.registering = undefined;
+    }
+  }
+
   private register(signature: string): Promise<void> {
     return (async () => {
-      this.transform = await this.host.transformAgents(this.applySeeds);
-      this.registrations.push(this.transform);
+      const next = await this.host.transformAgents(this.applySeeds);
+      if (this.disposed) {
+        try {
+          await next.dispose();
+        } catch {
+          // Ignore disposal failures during runtime teardown.
+        }
+        return;
+      }
+      this.transform = next;
+      this.registrations.push(next);
       this.signature = signature;
       await this.host.reloadAgents();
     })();

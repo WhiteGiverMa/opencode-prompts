@@ -35,6 +35,7 @@ const binary = process.env.OPENCODE_V2_BINARY ?? 'opencode2';
 const reloadMode = process.env.QA_RELOAD_MODE ?? 'artifact';
 const BODY = 'HOT_RELOAD_OWNED_BODY';
 const NATIVE = 'HOT_RELOAD_NATIVE_SYSTEM';
+const SUFFIX = 'HOT_RELOAD_MAGIC_CONTEXT_GUIDANCE';
 const MARKER = '<<<opencode-prompts|';
 
 let sandbox;
@@ -42,6 +43,8 @@ let project;
 let configDir;
 let pluginDir;
 let noopDir;
+let suffixDir;
+const capturedSystems = [];
 let logPath;
 let definitionPath;
 let env;
@@ -113,6 +116,7 @@ const mock = http.createServer(async (request, response) => {
   const sessionID = String(request.headers['x-opencode-session-id'] ?? 'unknown');
   const count = (primaryCounts.get(sessionID) ?? 0) + 1;
   primaryCounts.set(sessionID, count);
+  capturedSystems.push({ sessionID, count, system });
   if (count === 1 && body.stream) {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const emit = (delta, finish = null) =>
@@ -152,6 +156,13 @@ function buildFixtures() {
   noopDir = join(sandbox, 'noop');
   mkdirSync(noopDir, { recursive: true, mode: 0o700 });
   writeFileSync(join(noopDir, 'server.js'), "export default { id: 'qa-hot-reload-noop', async setup() { return () => {}; } };\n", { mode: 0o600 });
+  suffixDir = join(sandbox, 'suffix');
+  mkdirSync(suffixDir, { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(suffixDir, 'server.js'),
+    `export default { id: 'qa-hot-reload-suffix', async setup(ctx) { const reg = await ctx.session.hook('context', (event) => { if (event.system[0]) event.system[0].text += '\\n\\n${SUFFIX}'; }); return () => reg.dispose(); } };\n`,
+    { mode: 0o600 },
+  );
   pluginDir = join(sandbox, 'plugin');
   mkdirSync(pluginDir, { recursive: true, mode: 0o700 });
   cpSync(join(repo, 'dist'), join(pluginDir, 'dist'), { recursive: true });
@@ -189,8 +200,10 @@ function writeConfig(withNoop = false) {
     update: 'disable',
     snapshots: false,
     plugins: [
-      ...(withNoop ? [{ package: noopDir }] : []),
+      ...(reloadMode === 'trailing' ? [{ package: suffixDir }] : []),
+      ...(withNoop && reloadMode !== 'trailing' ? [{ package: noopDir }] : []),
       { package: pluginDir, options: { definition: '.qa/definition.jsonc', logFile: '.qa/prompts.log.jsonl' } },
+      ...(withNoop && reloadMode === 'trailing' ? [{ package: noopDir }] : []),
     ],
     provider: {
       mock: {
@@ -320,7 +333,7 @@ async function main() {
   assert(firstContext !== undefined, 'first context was not ok');
 
   const beforeReload = before.length;
-  if (reloadMode === 'config') {
+  if (reloadMode === 'config' || reloadMode === 'trailing') {
     writeConfig(true);
     await waitFor('noop plugin active', async () => {
       const list = (await api('/api/plugin')).json.data ?? [];
@@ -358,6 +371,19 @@ async function main() {
   assert.equal(prompt.ok, true, `second request failed: ${prompt.status}`);
   assert(after.some((record) => record.phase === 'context' && record.code === 'reseeded'), 'generate request did not reseed');
   assert(!after.some((record) => record.code === 'seed-missing'), 'seed-missing was logged after reload');
+  assert(!after.some((record) => record.code === 'region-missing'), 'region-missing was logged after reload');
+  if (reloadMode === 'trailing') {
+    assert(!after.some((record) => record.phase === 'startup'), 'prefix plugin unexpectedly restarted on trailing edit');
+    assert(after.some((record) => record.phase === 'seed' && record.code === 'seed-reordered'), 'transform order was not reclaimed');
+    const postReload = capturedSystems.filter((entry) => entry.sessionID === session.id && entry.count === 2);
+    assert(postReload.length >= 1, 'no post-reload primary request captured');
+    for (const entry of postReload) {
+      assert(entry.system.includes(BODY), 'post-reload request lost managed body');
+      assert(entry.system.includes(SUFFIX), 'post-reload request lost preceding plugin suffix');
+      assert(!entry.system.includes(NATIVE), 'post-reload request kept native system');
+      assert(!entry.system.includes(MARKER), 'post-reload request leaked markers');
+    }
+  }
   assert(answer.includes('HOT_RELOAD_OK'), 'generate request produced no answer');
 }
 

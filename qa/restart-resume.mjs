@@ -345,7 +345,7 @@ async function main() {
     assert(capture.system.includes(BODY), 'first request was not managed');
     assert(capture.system.includes(GUARD), 'first request lost the neighbor guard');
     assert(!capture.system.includes(NATIVE), 'first request kept the native system');
-    assert.equal(capture.system.split(MARKER).length - 1, 2, 'first request has an invalid owned region');
+    assert.equal(capture.system.split(MARKER).length - 1, 0, 'first request leaked owned markers');
   }
   await pause(1000);
 
@@ -381,8 +381,7 @@ async function main() {
     const family = capture.model === 'kimi-x' ? 'KIMI' : 'GPT';
     assert(capture.system.includes(`QA_MODEL=${family}`), 'resumed request used another model template');
     assert(capture.system.includes(`"id": "${capture.model}"`), 'resumed model binding is stale');
-    assert.equal(capture.system.split(MARKER).length - 1, 2, 'resumed request does not have exactly one owned pair');
-    assert(capture.system.includes('|begin>>>') && capture.system.includes('|end>>>'), 'resumed request has no owned region');
+    assert.equal(capture.system.split(MARKER).length - 1, 0, 'resumed request leaked owned markers');
     assert(capture.system.indexOf(GUARD) < capture.system.indexOf(BODY), 'owned region moved before the neighbor guard');
     assert(
       capture.messages.some((message) => message.role === 'user' && textOf(message.content).includes('The server restarted')),

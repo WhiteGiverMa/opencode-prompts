@@ -19,6 +19,7 @@ import {
   PromptsRuntime,
   beginMarker,
   endMarker,
+  seedNativeRegion,
   type AgentEditor,
   type ContextEvent,
   type ModelRefLike,
@@ -940,6 +941,193 @@ describe('region integrity and removal', () => {
     });
     await host.reloadAgents();
     await expect(host.firePrompt('s')).rejects.toMatchObject({ code: 'seed-missing' });
+    await cleanup();
+  });
+
+  test('reclaims transform tail order on admission when a later plugin reloads after opencode-prompts', async () => {
+    write('prompts.jsonc', definition(buildPolicy('BODY')));
+    const host = new FakeHost(dir);
+    host.role('build');
+    host.configuredSystem.set('build', 'CONFIG SYSTEM');
+    host.post((id) => host.configuredSystem.get(id));
+    await host.reloadAgents();
+    host.sessions.set('s', { agent: 'build', model: OPENAI });
+    const { runtime, cleanup } = await start(host);
+    await host.firePrompt('s');
+    const seed = `${beginMarker(runtime.generation, 'build')}\nBODY\n${endMarker(runtime.generation, 'build')}`;
+    expect(host.seedOf('build')).toBe(seed);
+    expect(host.transforms.length).toBe(2);
+
+    // Simulate ConfigAgentPlugin unloading and re-registering AFTER opencode-prompts's transform.
+    host.transforms.shift();
+    host.post((id) => host.configuredSystem.get(id));
+    await host.reloadAgents();
+    expect(host.seedOf('build')).toBe('CONFIG SYSTEM');
+
+    // A new admission must dispose the old transform, re-register at the tail, and reclaim the seed.
+    await host.firePrompt('s');
+    expect(host.seedOf('build')).toBe(seed);
+    expect(host.transforms.length).toBe(2);
+    const log = readFileSync(join(dir, 'opencode-prompts.log'), 'utf8');
+    expect(log).toContain('"code":"seed-reordered"');
+    expect(log).not.toContain('"code":"seed-deferred"');
+
+    const rendered = await host.fireContext(host.contextOf('s', 'build', OPENAI));
+    expect(rendered).toBe('BODY');
+    await cleanup();
+  });
+
+  test('in-flight context with preceding concatenated suffix reseeds and reclaims transform tail order', async () => {
+    write('prompts.jsonc', definition(buildPolicy('BODY')));
+    const host = new FakeHost(dir);
+    host.role('build');
+    host.configuredSystem.set('build', 'CONFIG SYSTEM');
+    host.post((id) => host.configuredSystem.get(id));
+    await host.reloadAgents();
+    host.sessions.set('s', { agent: 'build', model: OPENAI });
+    const { runtime, cleanup } = await start(host);
+    await host.firePrompt('s');
+    const seed = `${beginMarker(runtime.generation, 'build')}\nBODY\n${endMarker(runtime.generation, 'build')}`;
+    expect(host.seedOf('build')).toBe(seed);
+
+    // ConfigAgentPlugin reloads behind opencode-prompts and resets registry to native.
+    host.transforms.shift();
+    host.post((id) => host.configuredSystem.get(id));
+    await host.reloadAgents();
+    expect(host.seedOf('build')).toBe('CONFIG SYSTEM');
+
+    // Preceding session.context hook (e.g. magic-context) appends guidance to the native part.
+    const event: ContextEvent = {
+      sessionID: 's',
+      agent: 'build',
+      model: OPENAI,
+      system: [{ text: 'CONFIG SYSTEM\n\n<magic-context-guidance>' }],
+      tools: {},
+    };
+    await host.fireContext(event);
+    expect(event.system[0]?.text).toBe('BODY\n\n<magic-context-guidance>');
+    expect(systemText(event.system)).not.toContain('<<<opencode-prompts');
+    expect(host.seedOf('build')).toBe(seed);
+    expect(host.transforms.length).toBe(2);
+
+    const log = readFileSync(join(dir, 'opencode-prompts.log'), 'utf8');
+    expect(log).toContain('"code":"seed-reordered"');
+    expect(log).toContain('"code":"reseeded"');
+
+    // Next turn already sees our markers from the reclaimed tail transform.
+    const next = host.contextOf('s', 'build', OPENAI, '', '\n\n<magic-context-guidance>');
+    await host.fireContext(next);
+    expect(next.system[0]?.text).toBe('BODY\n\n<magic-context-guidance>');
+    expect(readFileSync(join(dir, 'opencode-prompts.log'), 'utf8')).toContain('"phase":"context","code":"ok"');
+    await cleanup();
+  });
+
+  test('concurrent order reclamations coalesce onto a single transform re-registration', async () => {
+    write('prompts.jsonc', definition(`"build": { "template": "BUILD" }, "plan": { "template": "PLAN" }`));
+    const host = new FakeHost(dir);
+    host.role('build');
+    host.role('plan');
+    host.configuredSystem.set('build', 'NATIVE BUILD');
+    host.configuredSystem.set('plan', 'NATIVE PLAN');
+    host.post((id) => host.configuredSystem.get(id));
+    await host.reloadAgents();
+    host.sessions.set('b', { agent: 'build', model: OPENAI });
+    host.sessions.set('p', { agent: 'plan', model: OPENAI });
+    const { cleanup } = await start(host);
+    await host.firePrompt('b');
+    await host.firePrompt('p');
+    expect(host.transforms.length).toBe(2);
+
+    // Invert order so ConfigAgentPlugin runs last.
+    host.transforms.shift();
+    host.post((id) => host.configuredSystem.get(id));
+    await host.reloadAgents();
+    expect(host.seedOf('build')).toBe('NATIVE BUILD');
+    expect(host.seedOf('plan')).toBe('NATIVE PLAN');
+
+    const releaseTransform = host.holdNextTransform();
+    const first = host.firePrompt('b');
+    const second = host.firePrompt('p');
+    await new Promise((settle) => setTimeout(settle, 0));
+    releaseTransform();
+    await Promise.all([first, second]);
+
+    expect(host.transforms.length).toBe(2);
+    expect(host.seedOf('build')).toContain('BUILD');
+    expect(host.seedOf('plan')).toContain('PLAN');
+    await cleanup();
+  });
+
+  test('bounded retry defers cleanly when host permanently overwrites seeds', async () => {
+    write('prompts.jsonc', definition(buildPolicy('BODY')));
+    const host = new FakeHost(dir);
+    host.role('build');
+    host.configuredSystem.set('build', 'CONFIG SYSTEM');
+    host.post((id) => host.configuredSystem.get(id));
+    await host.reloadAgents();
+    host.sessions.set('s', { agent: 'build', model: OPENAI });
+    const { cleanup } = await start(host);
+
+    const original = host.reloadAgents.bind(host);
+    host.reloadAgents = async () => {
+      await original();
+      const agent = host.agents.get('build');
+      if (agent !== undefined) agent.system = 'CONFIG SYSTEM';
+    };
+
+    const reloadsBefore = host.reloads;
+    await expect(host.firePrompt('s')).resolves.toBeUndefined();
+    expect(host.reloads - reloadsBefore).toBeLessThanOrEqual(3);
+    expect(host.transforms.length).toBe(2);
+    const log = readFileSync(join(dir, 'opencode-prompts.log'), 'utf8');
+    expect(log).toContain('"code":"seed-deferred"');
+    await cleanup();
+  });
+
+  test('seedNativeRegion replaces unique wrapped native span and preserves prefix, suffix, and sibling parts', () => {
+    const system = [{ text: 'GUARD' }, { text: 'PREFIX\nNATIVE BODY\nSUFFIX' }, { text: 'TAIL' }];
+    seedNativeRegion(system, 'NATIVE BODY', 'SEED');
+    expect(system).toEqual([{ text: 'GUARD' }, { text: 'PREFIX\nSEED\nSUFFIX' }, { text: 'TAIL' }]);
+  });
+
+  test('seedNativeRegion fails closed on empty, missing, duplicated, or marker-conflicting inputs', () => {
+    const dupSamePart = [{ text: 'NATIVE\nNATIVE' }];
+    expect(() => seedNativeRegion(dupSamePart, 'NATIVE', 'SEED')).toThrow(/region-missing/);
+    expect(dupSamePart[0]?.text).toBe('NATIVE\nNATIVE');
+
+    const dupOverlap = [{ text: 'ababa' }];
+    expect(() => seedNativeRegion(dupOverlap, 'aba', 'SEED')).toThrow(/region-missing/);
+    expect(dupOverlap[0]?.text).toBe('ababa');
+
+    const dupAcrossParts = [{ text: 'PREFIX\nNATIVE' }, { text: 'NATIVE\nSUFFIX' }];
+    expect(() => seedNativeRegion(dupAcrossParts, 'NATIVE', 'SEED')).toThrow(/region-missing/);
+
+    const withMarker = [{ text: 'NATIVE\n<<<opencode-prompts|g=old|agent=build|begin>>>' }];
+    expect(() => seedNativeRegion(withMarker, 'NATIVE', 'SEED')).toThrow(/region-malformed/);
+    expect(withMarker[0]?.text).toBe('NATIVE\n<<<opencode-prompts|g=old|agent=build|begin>>>');
+
+    const nativeWithMarker = [{ text: '<<<opencode-prompts|g=old|agent=build|begin>>>' }];
+    expect(() => seedNativeRegion(nativeWithMarker, '<<<opencode-prompts|g=old|agent=build|begin>>>', 'SEED')).toThrow(
+      /region-malformed/,
+    );
+  });
+
+  test('second admission after stale takeover does not fail on native capture', async () => {
+    write('prompts.jsonc', definition(buildPolicy('BODY')));
+    const host = new FakeHost(dir);
+    host.role('build');
+    host.configuredSystem.set('build', 'CONFIG SYSTEM');
+    host.post((id) => host.configuredSystem.get(id));
+    host.sessions.set('s', { agent: 'build', model: OPENAI });
+    const first = await start(host);
+    await host.firePrompt('s');
+    const oldSeed = host.seedOf('build');
+    await first.cleanup();
+    host.agents.get('build')!.system = oldSeed;
+
+    const { cleanup } = await start(host);
+    await host.firePrompt('s');
+    await expect(host.firePrompt('s')).resolves.toBeUndefined();
     await cleanup();
   });
 
